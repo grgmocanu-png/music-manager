@@ -110,6 +110,21 @@ class SpotifyPlaylist:
     owner: str = ""
     tracks: list[SpotifyTrack] = field(default_factory=list)
     skipped: int = 0   # episoade, fișiere locale, piese indisponibile
+    snapshot_id: str = ""      # versiunea playlistului la Spotify (se schimbă doar când se schimbă playlistul)
+    from_cache: str = ""       # de ce s-a folosit lista salvată în loc să o citim de la Spotify ("" = citit acum)
+
+
+class SpotifyQuotaError(SpotifyError):
+    """Spotify a oprit cererile pentru o vreme (cota aplicațiilor în Development Mode)."""
+
+    def __init__(self, wait_s: int = 0):
+        self.wait_s = wait_s
+        h = wait_s / 3600
+        when = (f" Mai încearcă peste ~{h:.0f} ore." if h >= 1.5 else
+                f" Mai încearcă peste ~{max(1, round(wait_s / 60))} minute." if wait_s > 60 else
+                " Mai încearcă mai târziu.")
+        super().__init__("Spotify a pus o limită pe cererile aplicației (prea multe verificări într-un timp "
+                         "scurt)." + when)
 
 
 def track_from_json(entry: dict) -> SpotifyTrack | None:
@@ -265,8 +280,16 @@ class SpotifyClient:
             with urllib.request.urlopen(req, timeout=30, context=self._ctx) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
-            if e.code == 429 and _retry < 5:
-                time.sleep(min(int(e.headers.get("Retry-After", "2") or 2), 30))
+            if e.code == 429:
+                detail = e.read().decode("utf-8", "ignore")
+                try:
+                    wait = int(e.headers.get("Retry-After", "2") or 2)
+                except ValueError:
+                    wait = 2
+                # cota zilnică a aplicațiilor în Development Mode: nu are rost să reîncercăm acum
+                if "QUOTA_EXCEEDED" in detail or wait > 60 or _retry >= 3:
+                    raise SpotifyQuotaError(wait)
+                time.sleep(max(1, wait))
                 return self.get(url, None, _retry + 1)
             if e.code == 401 and _retry < 1:
                 self.tokens["access_token"] = ""
@@ -295,10 +318,20 @@ class SpotifyClient:
         except SpotifyError:
             return []
 
-    def get_playlist(self, playlist_id: str, progress=None) -> SpotifyPlaylist:
-        meta = self.get(f"/playlists/{playlist_id}", {"fields": "id,name,owner(display_name)"})
+    def get_playlist(self, playlist_id: str, progress=None, snapshot: str = "",
+                     cached: list | None = None) -> SpotifyPlaylist:
+        """Piesele playlistului. Dacă dai versiunea știută (snapshot) și lista salvată, iar playlistul nu s-a
+        schimbat, nu mai citim piesele din nou: o singură cerere în loc de zeci (Spotify limitează cererile)."""
+        meta = self.get(f"/playlists/{playlist_id}", {"fields": "id,name,owner(display_name),snapshot_id"})
         pl = SpotifyPlaylist(id=playlist_id, name=meta.get("name") or playlist_id,
-                             owner=(meta.get("owner") or {}).get("display_name") or "")
+                             owner=(meta.get("owner") or {}).get("display_name") or "",
+                             snapshot_id=meta.get("snapshot_id") or "")
+        if snapshot and cached and pl.snapshot_id == snapshot:
+            pl.tracks = list(cached)
+            pl.from_cache = "neschimbat"
+            if progress:
+                progress(len(cached), len(cached))
+            return pl
         url = f"{API}/playlists/{playlist_id}/items?limit=50"
         seen = 0
         while url:

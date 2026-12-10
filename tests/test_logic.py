@@ -136,3 +136,37 @@ def test_safe_write_and_duplicates_dest(tmp_path):
     d2 = duplicates_dest(str(src), str(tmp_path / "A - B.mp3"), taken)
     assert os.path.basename(os.path.dirname(d1)) == "_Dubluri"
     assert d1 != d2 and d2.endswith("(2).mp3")
+
+
+def test_spotify_snapshot_cache_and_quota(monkeypatch):
+    """1.1.1: playlistul neschimbat nu se recitește; cota Spotify depășită dă o eroare clară, fără reîncercări lungi."""
+    import io
+    import urllib.error
+    from music_manager.core import spotify as sp
+    c = sp.SpotifyClient("x", {"access_token": "t", "refresh_token": "r", "expires_at": 9e12})
+    calls = []
+
+    def fake_get(url, params=None, _retry=0):
+        calls.append(url)
+        if url.startswith("/playlists/") and "/items" not in url:
+            return {"name": "Set", "snapshot_id": "S1"}
+        return {"items": [], "next": None, "total": 0}
+    monkeypatch.setattr(c, "get", fake_get)
+    cached = [sp.SpotifyTrack(id="a", title="T", artists=["A"])]
+    pl = c.get_playlist("p1", snapshot="S1", cached=cached)
+    assert pl.from_cache == "neschimbat" and pl.tracks == cached and len(calls) == 1
+    pl = c.get_playlist("p1", snapshot="S0", cached=cached)
+    assert pl.from_cache == "" and pl.snapshot_id == "S1" and len(calls) == 3
+
+    c2 = sp.SpotifyClient("x", {"access_token": "t", "refresh_token": "r", "expires_at": 9e12})
+    body = b'{"error":{"status":429,"message":"Too many requests","reason":"QUOTA_EXCEEDED"}}'
+
+    def boom(*a, **k):
+        raise urllib.error.HTTPError("u", 429, "x", {"Retry-After": "68000"}, io.BytesIO(body))
+    monkeypatch.setattr(sp.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(sp.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("nu aștepta")))
+    try:
+        c2.get("/me")
+        raise AssertionError("trebuia eroare")
+    except sp.SpotifyQuotaError as e:
+        assert "19 ore" in str(e) or "ore" in str(e)

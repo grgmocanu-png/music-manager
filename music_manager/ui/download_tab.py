@@ -653,6 +653,14 @@ class PlaylistsPanel(TrackTableBase):
 
         links = src.linked_files(self.store.items)
         rejected = {k: list(v) for k, v in (saved.rejected or {}).items()}
+        cached = []                                   # lista de la ultima verificare
+        for d in saved.last_rows or []:
+            try:
+                t = track_from_dict(d["t"])
+            except (KeyError, TypeError):
+                t = None
+            if t is not None:
+                cached.append(t)
 
         def work(progress, cancelled):
             if is_yt:
@@ -660,7 +668,19 @@ class PlaylistsPanel(TrackTableBase):
                 pl = yt.fetch_playlist(saved.url or pid, lambda d, t: progress(d, t, f"Citesc playlistul: {d}/{t}"))
             else:
                 progress(0, 0, "Citesc playlistul din " + ("TIDAL…" if is_td else "Spotify…"))
-                pl = client.get_playlist(pid, lambda d, t: progress(d, t, f"Citesc playlistul: {d}/{t}"))
+                prog = (lambda d, t: progress(d, t, f"Citesc playlistul: {d}/{t}"))
+                if is_td:
+                    pl = client.get_playlist(pid, prog)
+                else:
+                    from ..core.spotify import SpotifyPlaylist, SpotifyQuotaError
+                    try:
+                        pl = client.get_playlist(pid, prog, snapshot=saved.snapshot, cached=cached)
+                    except SpotifyQuotaError as e:
+                        if not cached:
+                            raise
+                        # Spotify ne-a limitat: lucrăm cu lista salvată (descărcarea de pe Soulseek merge normal)
+                        pl = SpotifyPlaylist(id=pid, name=saved.name, tracks=list(cached),
+                                             snapshot_id=saved.snapshot, from_cache=str(e))
             progress(0, 0, "Compar cu muzica ta…")
             cache = lib.LibraryCache(os.path.join(data_dir(), "biblioteca.json"))
             local = lib.scan(folders, cache, lambda d, t: progress(d, t, f"Verific fișierele: {d}/{t}"),
@@ -703,7 +723,13 @@ class PlaylistsPanel(TrackTableBase):
         pl, found, near = result
         saved = self.store.get(pl.id) or self.current
         saved.name = pl.name
+        if getattr(pl, "snapshot_id", "") and not getattr(pl, "from_cache", ""):
+            saved.snapshot = pl.snapshot_id
         self.tab.set_idle()
+        why = getattr(pl, "from_cache", "")
+        if why and why != "neschimbat":
+            self.tab.status.setText(f"{why} Până atunci folosesc lista salvată la ultima verificare; "
+                                    "descărcarea merge normal.")
 
         # unice + completăm detaliile negăsitelor din versiunea veche
         tracks, ids = [], set()
