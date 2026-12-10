@@ -28,6 +28,7 @@ class SavedPlaylist:
     files: dict = field(default_factory=dict)              # id -> fișierul descărcat / confirmat de tine
     rejected: dict = field(default_factory=dict)           # id -> fișiere despre care ai zis „nu e piesa mea”
     removed: dict = field(default_factory=dict)            # id -> {track, path, date}: scoase din playlistul online
+    snapshot: str = ""     # versiunea Spotify la ultima citire completă (dacă nu s-a schimbat, nu recitim piesele)
 
     def note_removed(self, current_ids, when: str) -> list[str]:
         """Compară cu verificarea anterioară: piesele care nu mai sunt în playlist și au fișier la tine."""
